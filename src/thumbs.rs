@@ -46,6 +46,8 @@ struct Job {
     hwnd_raw: isize,
     key: ThumbKey,
     is_audio: bool,
+    /// مسیر واقعی که تصویر از آن گرفته می‌شود (اگر خالی باشد key.path)
+    src: String,
 }
 
 struct WorkerState {
@@ -102,7 +104,8 @@ fn ensure_workers() -> Arc<WorkerState> {
                             }
                         };
 
-                        let img = extract_shell_image(&job.key.path, job.key.size, job.key.icon_only, job.is_audio);
+                        let src = if job.src.is_empty() { job.key.path.clone() } else { job.src.clone() };
+                        let img = extract_shell_image(&src, job.key.size, job.key.icon_only, job.is_audio);
                         if let Ok(mut pend) = s.pending.lock() {
                             pend.remove(&job.key);
                         }
@@ -122,7 +125,13 @@ fn ensure_workers() -> Arc<WorkerState> {
 }
 
 pub fn request(hwnd: HWND, path: &str, size: u32, icon_only: bool, is_audio: bool) {
-    let key = ThumbKey { path: path.to_string(), size, icon_only };
+    request_as(hwnd, path, path, size, icon_only, is_audio)
+}
+
+/// مثل request ولی کلید کش جداست از مسیر واقعی (برای آیکون‌های منوی New)
+pub fn request_as(hwnd: HWND, key_path: &str, src_path: &str, size: u32, icon_only: bool, is_audio: bool) {
+    let key = ThumbKey { path: key_path.to_string(), size, icon_only };
+    let src = src_path.to_string();
     let st = ensure_workers();
     if let Ok(mut pend) = st.pending.lock() {
         if !pend.insert(key.clone()) {
@@ -130,7 +139,7 @@ pub fn request(hwnd: HWND, path: &str, size: u32, icon_only: bool, is_audio: boo
         }
     }
     if let Ok(mut q) = st.queue.lock() {
-        q.push_back(Job { hwnd_raw: hwnd.0 as isize, key, is_audio });
+        q.push_back(Job { hwnd_raw: hwnd.0 as isize, key, is_audio, src });
         while q.len() > 220 {
             if let Some(old) = q.pop_front() {
                 if let Ok(mut pend) = st.pending.lock() {
