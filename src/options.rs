@@ -748,7 +748,7 @@ pub fn draw_options_dialog(
     hover_bg: D2D1_COLOR_F,
     text_hi: D2D1_COLOR_F,
     text_mid: D2D1_COLOR_F,
-    text_dim: D2D1_COLOR_F,
+_text_dim: D2D1_COLOR_F,
 ) {
     let pl = dlg.layout(win_w, win_h);
     let raw = (dlg.open_time.elapsed().as_secs_f32() / OPTIONS_ANIM_SECS).clamp(0.0, 1.0);

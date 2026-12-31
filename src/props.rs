@@ -12,7 +12,7 @@ use std::{
 };
 
 use windows::{
-    core::PCWSTR,
+    core::{PCWSTR, PWSTR},
     Win32::{
         Foundation::{FILETIME, HWND, LPARAM, WPARAM},
         Graphics::{
@@ -35,10 +35,58 @@ use crate::{
         drive_root_of, query_cluster_size, query_drive_space, query_volume_info, set_file_attrs,
         win32_enum_dir, FileEntry,
     },
-    gfx::{draw_entry_visual, Painter, UiFonts},
+    gfx::{draw_entry_visual, GpuThumbCache, Painter, UiFonts},
     text_edit::TextInput,
     thumbs::{self, ThumbKey},
 };
+
+#[link(name = "shlwapi")]
+unsafe extern "system" {
+    fn AssocQueryStringW(
+        flags: u32,
+        str_type: u32,
+        psz_assoc: PCWSTR,
+        psz_extra: PCWSTR,
+        psz_out: PWSTR,
+        pcch_out: *mut u32,
+    ) -> i32;
+}
+
+const ASSOCSTR_FRIENDLYAPPNAME: u32 = 4;
+const MAX_CALC_DEPTH: usize = 64;
+
+fn query_open_with_name(ext: &str) -> String {
+    if ext.is_empty() {
+        return "Default app".to_string();
+    }
+    let dot_ext = if ext.starts_with('.') {
+        ext.to_ascii_lowercase()
+    } else {
+        format!(".{}", ext.to_ascii_lowercase())
+    };
+    let mut wide: Vec<u16> = dot_ext.encode_utf16().collect();
+    wide.push(0);
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let hr = unsafe {
+        AssocQueryStringW(
+            0,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    };
+    if hr >= 0 && len > 1 {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or((len as usize).min(buf.len()));
+        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    "Default app".to_string()
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum PropsTab {
@@ -241,6 +289,7 @@ pub struct PropsDialog {
     pub name_input: TextInput,
     pub location: String,
     pub kind: String,
+    pub open_with_app: String,
     pub ext: String,
     pub is_dir: bool,
     pub is_drive: bool,
@@ -265,6 +314,7 @@ pub struct PropsDialog {
     pub orig_attrs: u32,
     pub pending_attrs: u32,
     pub tab: PropsTab,
+    pub details_scroll: f32,
     pub pos: Option<(f32, f32)>,
     pub donut_raw: Option<Vec<u8>>,
     pub donut_gpu: Option<ID2D1Bitmap>,
@@ -289,6 +339,19 @@ impl PropsDialog {
         let trimmed = self.name_input.text.trim();
         let name_changed = !self.is_drive && !trimmed.is_empty() && trimmed != self.orig_name;
         attr_changed || name_changed
+    }
+
+    #[allow(dead_code)]
+    pub fn scroll_details(&mut self, delta: f32) -> bool {
+        if self.tab != PropsTab::Details {
+            return false;
+        }
+        let next = (self.details_scroll - (delta / 120.0) * 46.0).clamp(0.0, 200.0);
+        if (next - self.details_scroll).abs() > 0.1 {
+            self.details_scroll = next;
+            return true;
+        }
+        false
     }
 
     pub fn window_rect(&self, win_w: f32, win_h: f32) -> D2D_RECT_F {
@@ -405,6 +468,11 @@ impl PropsDialog {
                     self.name = new_name.clone();
                     self.name_input.set_text(new_name.clone());
                     self.ext = extract_ext(&new_name, self.is_dir);
+                    self.open_with_app = if self.is_dir {
+                        String::new()
+                    } else {
+                        query_open_with_name(&self.ext)
+                    };
                     self.kind = if self.is_dir {
                         "File folder".to_string()
                     } else if self.ext.is_empty() {
@@ -495,20 +563,22 @@ fn spawn_props_folder_calc(hwnd: HWND, root: String, cluster_size: u64) {
     let hwnd_raw = hwnd.0 as isize;
     thread::spawn(move || {
         let (mut size, mut size_on_disk, mut files, mut folders) = (0u64, 0u64, 0u64, 0u64);
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
             if PROPS_GEN.load(Ordering::Relaxed) != generation {
                 return;
             }
             win32_enum_dir(&dir, |name, is_dir, sz, _| {
                 if is_dir {
                     folders += 1;
-                    let full = if dir.ends_with('\\') {
-                        format!("{dir}{name}")
-                    } else {
-                        format!("{dir}\\{name}")
-                    };
-                    stack.push(full);
+                    if depth < MAX_CALC_DEPTH {
+                        let full = if dir.ends_with('\\') {
+                            format!("{dir}{name}")
+                        } else {
+                            format!("{dir}\\{name}")
+                        };
+                        stack.push((full, depth + 1));
+                    }
                 } else {
                     files += 1;
                     size += sz;
@@ -605,6 +675,11 @@ pub fn build_props_dialog(hwnd: HWND, path: &str) -> PropsDialog {
             .unwrap_or_default()
     };
     let ext = extract_ext(&display_name, is_dir);
+    let open_with_app = if is_dir || is_drive {
+        String::new()
+    } else {
+        query_open_with_name(&ext)
+    };
     let kind = if is_drive {
         drive_type.clone()
     } else if is_dir {
@@ -646,6 +721,7 @@ pub fn build_props_dialog(hwnd: HWND, path: &str) -> PropsDialog {
         name_input: TextInput::new(name_str),
         location,
         kind,
+        open_with_app,
         ext,
         is_dir,
         is_drive,
@@ -670,6 +746,7 @@ pub fn build_props_dialog(hwnd: HWND, path: &str) -> PropsDialog {
         orig_attrs: attrs,
         pending_attrs: attrs,
         tab: PropsTab::General,
+        details_scroll: 0.0,
         pos: None,
         donut_raw,
         donut_gpu: None,
@@ -758,7 +835,7 @@ pub fn draw_props_dialog(
     fonts: &UiFonts,
     pd: &mut PropsDialog,
     raw_cache: &HashMap<ThumbKey, Option<thumbs::RawThumb>>,
-    gpu_cache: &mut HashMap<ThumbKey, Option<ID2D1Bitmap>>,
+    gpu_cache: &mut GpuThumbCache,
     hover: PropsHit,
     win_w: f32,
     win_h: f32,
@@ -914,6 +991,9 @@ pub fn draw_props_dialog(
                                 .ok()
                         };
                     }
+                    if pd.donut_gpu.is_some() {
+                        pd.donut_raw = None;
+                    }
                 }
                 let chart_sz = 132.0;
                 let chart_r = D2D_RECT_F {
@@ -953,7 +1033,7 @@ pub fn draw_props_dialog(
             } else {
                 draw_kv("Type of file:", &pd.kind, by + 74.0);
                 p.text("Opens with:", &fonts.small, D2D_RECT_F { left: bx + 14.0, top: by + 100.0, right: bx + 106.0, bottom: by + 124.0 }, with_alpha(text_dim, a));
-                p.text("Default app", &fonts.small, D2D_RECT_F { left: bx + 108.0, top: by + 100.0, right: pl.change_open_with.left - 8.0, bottom: by + 124.0 }, with_alpha(text_hi, a));
+                p.text(&pd.open_with_app, &fonts.small, D2D_RECT_F { left: bx + 108.0, top: by + 100.0, right: pl.change_open_with.left - 8.0, bottom: by + 124.0 }, with_alpha(text_hi, a));
                 draw_props_button(p, fonts, pl.change_open_with, "Change…", hover == PropsHit::ChangeOpenWith, true, false, accent, border_hi, a);
                 row_divider(by + 134.0);
 
@@ -1037,9 +1117,14 @@ pub fn draw_props_dialog(
             }
 
             unsafe { p.ctx.PushAxisAlignedClip(&D2D_RECT_F { left: table_r.left + 1.0, top: table_r.top + 27.0, right: table_r.right - 1.0, bottom: table_r.bottom - 1.0 }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE); }
-            let mut ry = table_r.top + 27.0;
+            let mut ry = table_r.top + 27.0 - pd.details_scroll;
             let mut zebra = false;
             for (k, v, is_hdr) in rows {
+                if ry + 23.0 < table_r.top + 27.0 {
+                    ry += 23.0;
+                    if !is_hdr { zebra = !zebra; }
+                    continue;
+                }
                 if ry > table_r.bottom {
                     break;
                 }

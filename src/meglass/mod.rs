@@ -1,4 +1,8 @@
-use std::{ffi::c_void, mem::transmute};
+use std::{
+    ffi::c_void,
+    mem::transmute,
+    time::{Duration, Instant},
+};
 
 use windows::{
     core::*,
@@ -34,7 +38,7 @@ type D3DCompileFn = unsafe extern "system" fn(
     pp_error_msgs: *mut Option<ID3DBlob>,
 ) -> HRESULT;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct MeGlassParams {
     pub frost: f32,
     pub refraction: f32,
@@ -81,15 +85,13 @@ struct BlurTarget {
     h: u32,
 }
 
+// بدون up1/up2/up3 اضافی: upsample مستقیماً روی lvl3/lvl2/lvl1 انجام می‌شود
 struct Pyramid {
     lvl0: BlurTarget,
     lvl1: BlurTarget,
     lvl2: BlurTarget,
     lvl3: BlurTarget,
     lvl4: BlurTarget,
-    up3: BlurTarget,
-    up2: BlurTarget,
-    up1: BlurTarget,
 }
 
 struct CompiledShaders {
@@ -104,7 +106,7 @@ struct CompiledShaders {
 fn compile_all_shaders() -> Result<CompiledShaders> {
     unsafe {
         let lib = LoadLibraryW(w!("d3dcompiler_47.dll"))?;
-        let proc = GetProcAddress(lib, s!("D3DCompile")).ok_or_else(|| Error::from_win32())?;
+        let proc = GetProcAddress(lib, s!("D3DCompile")).ok_or_else(Error::from_win32)?;
         let d3d_compile: D3DCompileFn = transmute(proc);
 
         let compile_one = |entry: PCSTR, target: PCSTR| -> Result<Vec<u8>> {
@@ -121,7 +123,7 @@ fn compile_all_shaders() -> Result<CompiledShaders> {
                 D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut blob,
-&mut err,
+                &mut err,
             );
             if hr.is_err() {
                 if let Some(e) = err {
@@ -150,7 +152,6 @@ fn compile_all_shaders() -> Result<CompiledShaders> {
             })
         })();
 
-        // آزادسازی کامل d3dcompiler_47.dll از حافظه!
         let _ = FreeLibrary(lib);
         result
     }
@@ -170,9 +171,13 @@ pub struct MeGlassEngine {
     cbuffer: ID3D11Buffer,
     pyramid: Option<Pyramid>,
     duplication: Option<IDXGIOutputDuplication>,
+    dupl_retry_at: Option<Instant>,
     bg_tex: Option<ID3D11Texture2D>,
     bg_srv: Option<ID3D11ShaderResourceView>,
     capture_enabled: bool,
+    blur_dirty: bool,
+    last_win_rect: [f32; 4],
+    last_params: MeGlassParams,
     desk_w: u32,
     desk_h: u32,
     out_origin_x: i32,
@@ -218,9 +223,6 @@ fn build_pyramid(device: &ID3D11Device, win_w: u32, win_h: u32) -> Result<Pyrami
         lvl2: make_blur_target(device, pw / 4, ph / 4)?,
         lvl3: make_blur_target(device, pw / 8, ph / 8)?,
         lvl4: make_blur_target(device, pw / 16, ph / 16)?,
-        up3: make_blur_target(device, pw / 8, ph / 8)?,
-        up2: make_blur_target(device, pw / 4, ph / 4)?,
-        up1: make_blur_target(device, pw / 2, ph / 2)?,
     })
 }
 
@@ -321,9 +323,13 @@ impl MeGlassEngine {
                 cbuffer: cbuffer.unwrap(),
                 pyramid: Some(pyramid),
                 duplication: None,
+                dupl_retry_at: None,
                 bg_tex: None,
                 bg_srv: None,
                 capture_enabled: true,
+                blur_dirty: true,
+                last_win_rect: [0.0; 4],
+                last_params: MeGlassParams::default(),
                 desk_w: 1920,
                 desk_h: 1080,
                 out_origin_x: 0,
@@ -342,6 +348,16 @@ impl MeGlassEngine {
 
     pub fn set_capture_enabled(&mut self, enabled: bool) {
         self.capture_enabled = enabled;
+        self.blur_dirty = true;
+    }
+
+    /// آزادسازی حافظه هرم بلور و staging buffers درایور هنگام Minimize
+    pub fn trim(&mut self) {
+        self.pyramid = None;
+        self.blur_dirty = true;
+        if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
+            unsafe { dxgi3.Trim(); }
+        }
     }
 
     fn init_duplication(&mut self, adapter: &IDXGIAdapter) -> Result<()> {
@@ -377,6 +393,8 @@ impl MeGlassEngine {
             self.bg_tex = Some(bg_tex);
             self.bg_srv = srv;
             self.duplication = Some(dupl);
+            self.dupl_retry_at = None;
+            self.blur_dirty = true;
         }
         Ok(())
     }
@@ -409,7 +427,7 @@ impl MeGlassEngine {
     pub fn resize(&mut self, width: u32, height: u32) {
         let w = width.max(1);
         let h = height.max(1);
-        if w == self.width && h == self.height {
+        if w == self.width && h == self.height && self.pyramid.is_some() {
             return;
         }
         unsafe {
@@ -422,34 +440,46 @@ impl MeGlassEngine {
         self.height = h;
         let _ = self.create_targets();
         self.pyramid = build_pyramid(&self.device, w, h).ok();
+        self.blur_dirty = true;
     }
 
-    fn capture_frame(&mut self) {
-        if !self.capture_enabled { return; }
+    fn capture_frame(&mut self) -> bool {
+        if !self.capture_enabled { return false; }
         if self.duplication.is_none() {
-            if let Ok(dxgi_dev) = self.device.cast::<IDXGIDevice>() {
-                if let Ok(adapter) = unsafe { dxgi_dev.GetAdapter() } {
-                    let _ = self.init_duplication(&adapter);
+            let allow = self.dupl_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
+            if allow {
+                self.dupl_retry_at = Some(Instant::now() + Duration::from_millis(500));
+                if let Ok(dxgi_dev) = self.device.cast::<IDXGIDevice>() {
+                    if let Ok(adapter) = unsafe { dxgi_dev.GetAdapter() } {
+                        let _ = self.init_duplication(&adapter);
+                    }
                 }
             }
         }
-        let Some(dupl) = self.duplication.clone() else { return };
-        let Some(bg_tex) = self.bg_tex.clone() else { return };
+        let Some(dupl) = self.duplication.clone() else { return false };
+        let Some(bg_tex) = self.bg_tex.clone() else { return false };
 
         unsafe {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut res: Option<IDXGIResource> = None;
             match dupl.AcquireNextFrame(0, &mut info, &mut res) {
                 Ok(()) => {
+                    let mut got_new = false;
                     if let Some(r) = res {
                         if let Ok(frame_tex) = r.cast::<ID3D11Texture2D>() {
                             self.context.CopyResource(&bg_tex, &frame_tex);
+                            got_new = true;
                         }
                     }
                     let _ = dupl.ReleaseFrame();
+                    got_new
                 }
                 Err(e) => {
-                    if e.code() == DXGI_ERROR_ACCESS_LOST { self.duplication = None; }
+                    if e.code() == DXGI_ERROR_ACCESS_LOST {
+                        self.duplication = None;
+                        self.dupl_retry_at = Some(Instant::now() + Duration::from_millis(250));
+                    }
+                    false
                 }
             }
         }
@@ -470,19 +500,29 @@ impl MeGlassEngine {
     }
 
     pub fn render(&mut self, hwnd: HWND, params: MeGlassParams, draw_ui: impl FnOnce(&ID2D1DeviceContext, f32, f32)) {
-        self.capture_frame();
+        if self.pyramid.is_none() {
+            self.pyramid = build_pyramid(&self.device, self.width, self.height).ok();
+            self.blur_dirty = true;
+        }
+        let captured_new = self.capture_frame();
 
         let mut pt = POINT::default();
         unsafe { let _ = ClientToScreen(hwnd, &mut pt); }
 
         let frost = params.frost.clamp(0.0, 1.0);
+        let win_rect = [
+            (pt.x - self.out_origin_x) as f32,
+            (pt.y - self.out_origin_y) as f32,
+            self.width as f32,
+            self.height as f32,
+        ];
+        let need_blur = self.blur_dirty
+            || captured_new
+            || win_rect != self.last_win_rect
+            || params != self.last_params;
+
         let mut cb = MeGlassConstants {
-            win_rect: [
-                (pt.x - self.out_origin_x) as f32,
-                (pt.y - self.out_origin_y) as f32,
-                self.width as f32,
-                self.height as f32,
-            ],
+            win_rect,
             desk_size: [self.desk_w as f32, self.desk_h as f32],
             src_size: [self.desk_w as f32, self.desk_h as f32],
             frost,
@@ -503,19 +543,27 @@ impl MeGlassEngine {
             self.context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
 
             if let (Some(rtv), Some(bg_srv), Some(pyr)) = (&self.rtv, &self.bg_srv, &self.pyramid) {
-                self.run_blur_pass(&self.ps_crop, bg_srv, &pyr.lvl0, &mut cb, self.desk_w, self.desk_h);
+                if need_blur {
+                    self.run_blur_pass(&self.ps_crop, bg_srv, &pyr.lvl0, &mut cb, self.desk_w, self.desk_h);
 
-                if frost > 0.005 {
-                    self.run_blur_pass(&self.ps_down, &pyr.lvl0.srv, &pyr.lvl1, &mut cb, pyr.lvl0.w, pyr.lvl0.h);
-                    self.run_blur_pass(&self.ps_down, &pyr.lvl1.srv, &pyr.lvl2, &mut cb, pyr.lvl1.w, pyr.lvl1.h);
-                    self.run_blur_pass(&self.ps_down, &pyr.lvl2.srv, &pyr.lvl3, &mut cb, pyr.lvl2.w, pyr.lvl2.h);
-                    self.run_blur_pass(&self.ps_down, &pyr.lvl3.srv, &pyr.lvl4, &mut cb, pyr.lvl3.w, pyr.lvl3.h);
+                    if frost > 0.005 {
+                        self.run_blur_pass(&self.ps_down, &pyr.lvl0.srv, &pyr.lvl1, &mut cb, pyr.lvl0.w, pyr.lvl0.h);
+                        self.run_blur_pass(&self.ps_down, &pyr.lvl1.srv, &pyr.lvl2, &mut cb, pyr.lvl1.w, pyr.lvl1.h);
+                        self.run_blur_pass(&self.ps_down, &pyr.lvl2.srv, &pyr.lvl3, &mut cb, pyr.lvl2.w, pyr.lvl2.h);
+                        self.run_blur_pass(&self.ps_down, &pyr.lvl3.srv, &pyr.lvl4, &mut cb, pyr.lvl3.w, pyr.lvl3.h);
 
-                    self.run_blur_pass(&self.ps_up, &pyr.lvl4.srv, &pyr.up3, &mut cb, pyr.lvl4.w, pyr.lvl4.h);
-                    self.run_blur_pass(&self.ps_up, &pyr.up3.srv, &pyr.up2, &mut cb, pyr.up3.w, pyr.up3.h);
-                    self.run_blur_pass(&self.ps_up, &pyr.up2.srv, &pyr.up1, &mut cb, pyr.up2.w, pyr.up2.h);
+                        // upsample درجا بدون نیاز به تکسچرهای اضافه
+                        self.run_blur_pass(&self.ps_up, &pyr.lvl4.srv, &pyr.lvl3, &mut cb, pyr.lvl4.w, pyr.lvl4.h);
+                        self.run_blur_pass(&self.ps_up, &pyr.lvl3.srv, &pyr.lvl2, &mut cb, pyr.lvl3.w, pyr.lvl3.h);
+                        self.run_blur_pass(&self.ps_up, &pyr.lvl2.srv, &pyr.lvl1, &mut cb, pyr.lvl2.w, pyr.lvl2.h);
+                    }
+
+                    self.last_win_rect = win_rect;
+                    self.last_params = params;
+                    self.blur_dirty = false;
                 }
 
+                self.context.UpdateSubresource(&self.cbuffer, 0, None, &cb as *const _ as _, 0, 0);
                 let vp = D3D11_VIEWPORT { Width: self.width as f32, Height: self.height as f32, MaxDepth: 1.0, ..Default::default() };
                 self.context.RSSetViewports(Some(&[vp]));
                 self.context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
@@ -524,9 +572,9 @@ impl MeGlassEngine {
                     0,
                     Some(&[
                         Some(pyr.lvl0.srv.clone()),
-                        Some(pyr.up1.srv.clone()),
-                        Some(pyr.up2.srv.clone()),
-                        Some(pyr.up3.srv.clone()),
+                        Some(pyr.lvl1.srv.clone()),
+                        Some(pyr.lvl2.srv.clone()),
+                        Some(pyr.lvl3.srv.clone()),
                         Some(pyr.lvl4.srv.clone()),
                     ]),
                 );
